@@ -7,7 +7,7 @@
  *   3. Wait for "DONE". Two JSON files download automatically.
  *
  * What it does
- *   - Pages the v5 investor-loan-list endpoint for OPEN and CLOSED loans.
+ *   - Pages v7 portfolio-loan-list in batches of 10 for OPEN and CLOSED loans.
  *   - Fetches borrower-details for every loan (score, bureau, city, income...).
  *   - Fetches portfolio totals and the live marketplace snapshot.
  *   - Produces the two files the analytics pipeline expects:
@@ -17,23 +17,26 @@
  * Safety
  *   - Signed agreement URLs are removed (STRIP_AGREEMENT = true).
  *   - PAN / phone / email keys are removed recursively.
- *   - No data leaves your browser. Nothing is uploaded.
+ *   - Requests and credentials go only to LenDenClub; exports stay local.
+ *   - Exports still contain sensitive borrower data. Do not publish them.
  *   - Raw files stay local; do not commit them (see .gitignore).
  *
- * Config
- *   investorId / apiKey are auto-detected from the page. If detection fails,
- *   set them manually below: open DevTools > Network > any investor-api call,
- *   copy the investor_id query parameter and the x-ldc-key request header.
+ * Credentials and recovery
+ *   Paste Authorization and x-ldc-key from the SAME successful request when
+ *   prompted. The investor ID is read from the token; no credentials are saved.
+ *   Stop: window.__ldcScraperStop(); save progress: window.__ldcSavePartial().
+ *   Save completed files again: window.__ldcSaveResults().
+ *   Partial data is memory-only: save it before closing/reloading this tab.
+ *   Completeness covers MANUAL_LENDING only; marketplace data is a 10-row sample.
  */
 (async () => {
   'use strict';
 
   const CONFIG = {
-    apiBase: 'https://investor-api.lendenclub.com/api/ims/retail-investor/v5/web',
-    investorId: '',
-    apiKey: '',
+    apiBase: 'https://investor-api.lendenclub.com/api/ims/retail-investor',
     partnerCode: 'LDC',
-    pageSize: 100,
+    pageSize: 10,
+    listConcurrency: 2,
     detailConcurrency: 4,
     requestDelayMs: 180,
     retries: 3,
@@ -41,7 +44,11 @@
     autoDownload: true,
   };
 
-  if (window.__ldcScraperRunning) {
+  if (location.origin !== 'https://app.lendenclub.com') {
+    console.error('[LDC] Run this on https://app.lendenclub.com/portfolio');
+    return;
+  }
+  if (window.__ldcScraperRunning || window.__ldcPageTestRunning) {
     console.warn('[LDC] A scrape is already running in this tab.');
     return;
   }
@@ -98,138 +105,186 @@
     if (!ok) warn(message);
   };
 
-  // ------------------------------------------------------- credentials ----
-  function detectCredentials() {
-    const candidates = [];
-    const push = (v) => {
-      if (typeof v === 'string' && v && !candidates.includes(v)) candidates.push(v);
-    };
-    for (const storage of [window.localStorage, window.sessionStorage]) {
-      try {
-        for (let i = 0; i < storage.length; i += 1) {
-          const key = storage.key(i);
-          push(storage.getItem(key));
-          try {
-            const value = JSON.parse(storage.getItem(key));
-            if (value && typeof value === 'object') {
-              for (const [k, v] of Object.entries(value)) {
-                if (typeof v === 'string') push(v);
-                if (v && typeof v === 'object') {
-                  for (const [k2, v2] of Object.entries(v)) {
-                    if (/invest|user|token|key/i.test(`${k}.${k2}`) && typeof v2 === 'string') push(v2);
-                  }
-                }
-              }
-            }
-          } catch {}
-        }
-      } catch {}
+  function download(name, data) {
+    const blob = new Blob([JSON.stringify(sanitise(data), null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    try { a.click(); } finally {
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
     }
-    const investorId = CONFIG.investorId || candidates.find((v) => /^[A-Z0-9]{10}$/.test(v)) || '';
-    const apiKey = CONFIG.apiKey || candidates.find((v) => v.length >= 40 && /[+/=]/.test(v)) || '';
-    if (!investorId) warn('Could not auto-detect investor_id. Set CONFIG.investorId manually.');
-    if (!apiKey) warn('Could not auto-detect x-ldc-key. Set CONFIG.apiKey manually.');
-    return { investorId, apiKey };
   }
 
-  const creds = detectCredentials();
-  if (!creds.investorId) {
-    finish(false, 'Missing investor_id — edit CONFIG.investorId at the top of the script.');
+  // ------------------------------------------------------- credentials ----
+  // Credentials are entered locally and are never included in exports.
+  function detectCredentials() {
+    const token = (window.prompt('Paste current Authorization from a successful LenDenClub request (kept in this tab only):') || '').trim().replace(/^Token\s+/i, '');
+    if (!token) throw new Error('Canceled: no Authorization.');
+    let payload;
+    try {
+      const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      payload = JSON.parse(atob(part.padEnd(Math.ceil(part.length / 4) * 4, '=')));
+    } catch { throw new Error('Invalid Authorization token format.'); }
+    if (typeof payload?.user?.user_id !== 'string' || !payload.user.user_id ||
+        !Number.isFinite(payload.exp) || payload.exp * 1000 <= Date.now() + 60000) {
+      throw new Error('Token missing account ID or expired. Use a fresh successful request.');
+    }
+    const apiKey = (window.prompt('Paste x-ldc-key from the SAME successful request:') || '').trim();
+    if (!apiKey) throw new Error('Canceled: no x-ldc-key.');
+    return { investorId: payload.user.user_id, apiKey, authorization: `Token ${token}`, expiresAt: payload.exp * 1000 };
+  }
+
+  let creds;
+  try {
+    creds = detectCredentials();
+  } catch (error) {
+    finish(false, error.message);
     return;
   }
-  log('Investor', creds.investorId, '| key', creds.apiKey ? `${creds.apiKey.slice(0, 8)}…` : 'missing');
+  log('Credentials loaded; values are not logged.');
+  const controller = new AbortController();
+  let stopped = false;
+  const partial = {
+    generated_at: new Date().toISOString(), complete: false,
+    loan_lists: { open: [], closed: [] }, reported_counts: {},
+    borrower_details: Object.create(null),
+  };
+  window.__ldcScrapePartial = partial;
+  window.__ldcScraperStop = () => { stopped = true; controller.abort(); };
+  window.__ldcSavePartial = () => download('lendenclub_PARTIAL.json', sanitise(partial));
 
-  // ------------------------------------------------------------- fetch ----
-  const headers = (json = false) => ({
-    accept: 'application/json, text/plain, */*',
-    'accept-language': 'en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7',
-    ...(json ? { 'content-type': 'application/json' } : {}),
-    ...(creds.apiKey ? { 'x-ldc-key': creds.apiKey } : {}),
-  });
-
-  async function request(path, { method = 'GET', body, retries = CONFIG.retries } = {}) {
-    let lastError;
-    for (let attempt = 0; attempt <= retries; attempt += 1) {
-      try {
-        const res = await fetch(`${CONFIG.apiBase}${path}`, {
-          method,
-          credentials: 'include',
-          headers: headers(Boolean(body)),
-          body: body ? JSON.stringify(body) : undefined,
-        });
-        if (res.status === 429 || res.status >= 500) throw new Error(`HTTP ${res.status}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json();
-        if (json && json.success === 0) throw new Error(json.message || 'API returned success:0');
-        return json;
-      } catch (err) {
-        lastError = err;
-        if (attempt < retries) {
-          const backoff = 500 * 2 ** attempt;
-          warn(`${path} failed (${err.message}); retry in ${backoff}ms`);
-          await sleep(backoff);
-        }
-      }
-    }
-    throw lastError;
+  function stop(message) {
+    stopped = true;
+    controller.abort();
+    return new Error(message);
   }
 
-  async function pool(items, limit, worker) {
+  async function request(path, { method = 'GET', body } = {}) {
+    const version = /^\/(portfolio-loan-list|available-loans)(?:\?|$)/.test(path) ? 'v7' : 'v6';
+    const base = `${CONFIG.apiBase}/${version}/web`;
+    for (let attempt = 0; attempt <= CONFIG.retries; attempt += 1) {
+      if (stopped) throw new Error('Stopped; partial data is retained.');
+      if (Date.now() >= creds.expiresAt - 1000) throw stop('Authorization expired; partial data is retained.');
+      let res;
+      try {
+        res = await fetch(`${base}${path}`, {
+          method, mode: 'cors', credentials: 'omit', redirect: 'error',
+          headers: {
+            accept: '*/*', 'accept-language': 'en-IN,en-US;q=0.9,en;q=0.8',
+            authorization: creds.authorization, 'x-ldc-key': creds.apiKey,
+            ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]),
+        });
+      } catch {
+        throw stop('Network/CORS failure, timeout, or cancellation. Stopped without retrying; partial data is retained.');
+      }
+      if ([401, 403, 429].includes(res.status)) {
+        throw stop(`HTTP ${res.status}; stopped without retrying. Check normal portfolio access before restarting.`);
+      }
+      if (res.status >= 500 && attempt < CONFIG.retries) {
+        await res.body?.cancel();
+        await sleep(1000 * 2 ** attempt);
+        continue;
+      }
+      if (!res.ok) throw stop(`HTTP ${res.status}; partial data is retained.`);
+      let json;
+      try { json = await res.json(); }
+      catch { throw stop('API returned invalid JSON.'); }
+      if (!json || ![1, true].includes(json.success)) throw stop('API did not report success.');
+      return json;
+    }
+    throw stop('Request retries exhausted.');
+  }
+
+  async function pool(items, limit, worker, report = true) {
     let index = 0;
     let done = 0;
+    let failure;
     const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (index < items.length) {
-        const current = index;
-        index += 1;
-        await worker(items[current], current);
-        done += 1;
-        if (done % 25 === 0 || done === items.length) {
-          setPhase('Fetching borrower details', 20 + (done / items.length) * 70, `${done} / ${items.length} loans`);
+      while (!stopped && index < items.length) {
+        const current = index++;
+        try {
+          await worker(items[current], current);
+          done += 1;
+          if (report && (done % 25 === 0 || done === items.length)) {
+            setPhase('Fetching borrower details', 20 + (done / items.length) * 70, `${done} / ${items.length} loans`);
+          }
+        } catch (error) {
+          failure ??= error;
+          stopped = true;
+          controller.abort();
         }
       }
     });
+    // Wait for in-flight workers before releasing the duplicate-run guard.
     await Promise.all(runners);
+    if (failure) throw failure;
+    if (stopped) throw new Error('Stopped; partial data is retained.');
   }
 
-  // ------------------------------------------------------------- lists ----
   async function fetchList(type) {
-    const rows = [];
-    let offset = 0;
-    let total = Infinity;
-    while (offset < total) {
-      const qs = new URLSearchParams({
-        limit: String(CONFIG.pageSize),
-        offset: String(offset),
-        investor_id: creds.investorId,
-        partner_code: CONFIG.partnerCode,
-        partner_id: '',
-        investment_type: 'MANUAL_LENDING',
-        type,
+    const rows = partial.loan_lists[type.toLowerCase()];
+    const seen = new Set();
+    let total;
+    const pages = new Map();
+    async function page(start) {
+      const json = await request('/portfolio-loan-list', {
+        method: 'POST', body: {
+          page_size: 10, start, investor_id: creds.investorId,
+          partner_code: CONFIG.partnerCode, partner_id: '',
+          investment_type: 'MANUAL_LENDING', loan_type: type,
+        },
       });
-      const json = await request(`/investor-loan-list?${qs}`);
-      const data = json?.data ?? {};
-      const bucket = data[type.toLowerCase()] ?? data[type] ?? {};
-      total = num(bucket[`${type.toLowerCase()}_count`], num(data.total_count, rows.length));
-      const page = Array.isArray(bucket.loans) ? bucket.loans : Array.isArray(data.loans) ? data.loans : [];
-      if (!page.length) break;
-      for (const row of page) rows.push({ ...row, __list_type: type, __investment_type: 'MANUAL_LENDING' });
-      offset += page.length;
-      setPhase(`Listing ${type} loans`, type === 'OPEN' ? (offset / Math.max(total, 1)) * 15 : 15 + (offset / Math.max(total, 1)) * 5, `${rows.length} rows`);
+      const data = json?.data;
+      if (!Array.isArray(data?.loans) || !Number.isSafeInteger(data.loan_count) || data.loan_count < 0) {
+        throw stop('Unexpected loan-list response; refusing an incomplete export.');
+      }
+      if (total !== undefined && data.loan_count !== total) throw stop('Loan count changed during pagination; restart for a fresh snapshot.');
+      total = data.loan_count;
+      partial.reported_counts[type.toLowerCase()] = total;
+      if (data.loans.length !== Math.min(10, Math.max(0, total - start))) {
+        throw stop('Short or oversized loan page; refusing an incomplete export.');
+      }
+      const pageIds = new Set();
+      for (const row of data.loans) {
+        const id = row?.loan_id;
+        if (typeof id !== 'string' || !id.trim() || seen.has(id) || pageIds.has(id)) {
+          throw stop('Missing or duplicate loan ID; refusing an incomplete export.');
+        }
+        if (typeof row.source !== 'string' || !row.source.trim()) {
+          throw stop('Missing loan source; refusing to guess borrower-detail parameters.');
+        }
+        pageIds.add(id);
+      }
+      for (const id of pageIds) seen.add(id);
+      const saved = data.loans.map((row) => sanitise({ ...row, __list_type: type, __investment_type: 'MANUAL_LENDING' }));
+      pages.set(start, saved);
+      rows.push(...saved);
+      setPhase(`Listing ${type} loans`, type === 'OPEN' ? rows.length / Math.max(total, 1) * 15 : 15 + rows.length / Math.max(total, 1) * 5, `${rows.length} / ${total} rows`);
       await sleep(CONFIG.requestDelayMs);
-      if (page.length < CONFIG.pageSize) break;
     }
+    await page(0);
+    const offsets = Array.from({ length: Math.max(0, Math.ceil(total / 10) - 1) }, (_, i) => (i + 1) * 10);
+    await pool(offsets, CONFIG.listConcurrency, page, false);
+    rows.splice(0, rows.length, ...[...pages].sort((a, b) => a[0] - b[0]).flatMap((entry) => entry[1]));
+    if (rows.length !== total) throw stop('Loan count mismatch; refusing an incomplete export.');
     return { rows, total };
   }
 
   // ----------------------------------------------------------- sanitise ----
-  const PII_KEY = /^(pan|pan_no|pan_number|phone|mobile|email|aadhaar|account_number|ifsc|upi)$/i;
+  const PII_KEY = /^(pan|pan_no|pan_number|phone|phone_number|mobile|mobile_number|email|email_address|aadhaar|aadhar|account_number|bank_account_number|ifsc|upi|investor_id|authorization|token|access_token|refresh_token|api_key|x-ldc-key)$/i;
   function sanitise(value) {
     if (Array.isArray(value)) return value.map(sanitise);
     if (!value || typeof value !== 'object') return value;
     const out = {};
     for (const [key, val] of Object.entries(value)) {
       if (PII_KEY.test(key)) continue;
-      if (CONFIG.stripAgreement && key === 'agreement') continue;
+      if (CONFIG.stripAgreement && /agreement/i.test(key)) continue;
       out[key] = sanitise(val);
     }
     return out;
@@ -376,10 +431,11 @@
       return true;
     });
     log(`Unique loans: ${uniqueRows.length}`);
-    if (!uniqueRows.length) throw new Error('No loans returned. Check investor_id and that you are logged in.');
+    // Zero reported loans is a valid, complete portfolio.
 
-    const details = {};
-    let failed = 0;
+    if (uniqueRows.length !== allRows.length) throw stop('Loan appears in both lists; restart for a consistent snapshot.');
+    const details = partial.borrower_details;
+    const failed = 0;
     setPhase('Fetching borrower details', 20, `0 / ${uniqueRows.length} loans`);
     await pool(uniqueRows, CONFIG.detailConcurrency, async (row) => {
       const loanId = txt(row.loan_id);
@@ -390,44 +446,34 @@
         investor_id: creds.investorId,
         is_upcoming_investments_details: 'False',
       });
-      try {
-        const json = await request(`/borrower-details?${qs}`);
-        details[loanId] = sanitise(json?.data ?? {});
-      } catch (err) {
-        failed += 1;
-        warn(`details failed for ${loanId}: ${err.message}`);
+      const json = await request(`/borrower-details?${qs}`);
+      if (!json.data || typeof json.data !== 'object' || Array.isArray(json.data) ||
+          !json.data.loan || typeof json.data.loan !== 'object' || Array.isArray(json.data.loan)) {
+        throw stop('Unexpected borrower-details response; partial data is retained.');
       }
+      const returnedIds = [json.data.loan_id, json.data.loan.loan_id].filter(id => id !== undefined);
+      if (!returnedIds.length || returnedIds.some(id => id !== loanId)) {
+        throw stop('Borrower detail ID mismatch; partial data is retained.');
+      }
+      details[loanId] = sanitise(json.data);
       await sleep(CONFIG.requestDelayMs);
     });
     log(`Details: ${Object.keys(details).length} ok, ${failed} failed`);
 
     setPhase('Fetching portfolio totals', 92);
-    let portfolio = {};
-    try {
-      portfolio = await request('/portfolio?investment_type=MANUAL_LENDING');
-    } catch (err) {
-      warn('portfolio failed:', err.message);
-    }
+    const portfolio = sanitise(await request('/portfolio', { method: 'POST', body: {} }));
+    partial.portfolio = portfolio;
 
-    setPhase('Fetching marketplace snapshot', 95);
-    let available = {};
-    try {
-      available = await request('/available-loans', {
-        method: 'POST',
-        body: {
-          filters: [],
-          sort_by: [],
-          partner_code: CONFIG.partnerCode,
-          investor_id: creds.investorId,
-          partner_id: '',
-          limit: 100,
-          offset: 0,
-          loan_ids: [],
-        },
-      });
-    } catch (err) {
-      warn('available-loans failed:', err.message);
-    }
+    setPhase('Fetching marketplace sample', 95);
+    const available = sanitise(await request('/available-loans', {
+      method: 'POST',
+      body: {
+        filters: [], sort_by: [], partner_code: CONFIG.partnerCode,
+        investor_id: creds.investorId, partner_id: '',
+        limit: 10, offset: 0, loan_ids: [],
+      },
+    }));
+    partial.available_loans = available;
 
     const generatedAt = new Date().toISOString();
     const asOf = generatedAt.slice(0, 10);
@@ -464,26 +510,17 @@
       available_loans: available?.data ?? available ?? {},
     };
 
-    const download = (name, data) => {
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-    };
-
-    if (CONFIG.autoDownload) {
+    partial.complete = true;
+    window.__ldcScrapeResult = { flat, full };
+    window.__ldcSaveResults = async () => {
       download(`lending_data_import_${asOf}.json`, flat);
       await sleep(600);
       download(`lendenclub_FULL_${asOf}.json`, full);
-    }
+    };
 
-    // Keep copies in window for manual save if the automatic download was blocked.
-    window.__ldcScrapeResult = { flat, full };
+    if (CONFIG.autoDownload) await window.__ldcSaveResults();
+
+    // Both payloads remain available even if the browser blocks automatic downloads.
 
     const counts = loans.reduce(
       (acc, loan) => {
